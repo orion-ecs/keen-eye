@@ -222,6 +222,10 @@ public sealed class TcpTransport : INetworkTransport
         {
             // Connection lost
         }
+        catch (ObjectDisposedException)
+        {
+            // Connection disposed by an explicit game-loop disconnect
+        }
         catch (OperationCanceledException)
         {
             // Cancelled
@@ -237,16 +241,15 @@ public sealed class TcpTransport : INetworkTransport
     {
         if (connections.TryRemove(connectionId, out var connection))
         {
-            connection.Dispose();
-
             if (deferEvent)
             {
-                // Background-thread origin: hand off to the game loop.
-                events.Enqueue(new TransportEvent { Kind = TransportEventKind.Disconnected, ConnectionId = connectionId });
+                // Background-thread origin: hand off disposal and notification to the game loop.
+                events.Enqueue(new TransportEvent { Kind = TransportEventKind.Disconnected, ConnectionId = connectionId, Connection = connection });
             }
             else
             {
-                // Called from an explicit game-loop operation (Disconnect/Send): safe to fire directly.
+                // Called from an explicit game-loop operation (Disconnect/Send): safe to dispose and fire directly.
+                connection.Dispose();
                 ClientDisconnected?.Invoke(connectionId);
             }
         }
@@ -341,6 +344,10 @@ public sealed class TcpTransport : INetworkTransport
         {
             // Connection lost
         }
+        catch (ObjectDisposedException)
+        {
+            // Stream disposed by Disconnect()
+        }
         catch (OperationCanceledException)
         {
             // Cancelled
@@ -417,9 +424,10 @@ public sealed class TcpTransport : INetworkTransport
             Interlocked.Add(ref bytesSent, HeaderSize + data.Length);
             Interlocked.Increment(ref packetsSent);
         }
-        catch (IOException)
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException)
         {
-            // Connection lost
+            // Connection lost, or the connection was disposed concurrently by the
+            // background receive loop / Disconnect while this send was in flight.
             if (isServer)
             {
                 HandleClientDisconnection(connectionId);
@@ -524,6 +532,7 @@ public sealed class TcpTransport : INetworkTransport
                     break;
 
                 case TransportEventKind.Disconnected:
+                    evt.Connection?.Dispose();
                     ClientDisconnected?.Invoke(evt.ConnectionId);
                     break;
 
@@ -595,6 +604,12 @@ public sealed class TcpTransport : INetworkTransport
             Disconnect();
         }
 
+        // Release connections whose deferred disconnect events have not been drained yet.
+        while (events.TryDequeue(out var pending))
+        {
+            pending.Connection?.Dispose();
+        }
+
         disposed = true;
         listenerCts?.Dispose();
     }
@@ -634,5 +649,6 @@ public sealed class TcpTransport : INetworkTransport
         public required TransportEventKind Kind { get; init; }
         public required int ConnectionId { get; init; }
         public byte[]? Data { get; init; }
+        public ClientConnection? Connection { get; init; }
     }
 }
